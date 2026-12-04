@@ -1,0 +1,6 @@
+.DS_Store
+*.o
+sidecar-ctl
+config
+*.log
+*.state

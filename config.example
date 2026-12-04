@@ -1,0 +1,16 @@
+# ipad-sidecar configuration
+# Target iPad Sidecar UUID (leave empty to auto-select the first available iPad)
+IPAD_UUID=""
+
+# Home gateway router MAC address(es), space-separated, lowercase aa:bb:cc:dd:ee:ff
+# Run `ipad home add` while connected to your home network to populate this automatically.
+HOME_GATEWAY_MACS=""
+
+# Max seconds to wait for iPad WiFiP2P broadcast on manual `ipad` connect
+MANUAL_WAIT_SECONDS="25"
+
+# Auto-connect when at home (1 = on, 0 = off)
+AUTO_ENABLED="1"
+
+# LaunchAgent label (defaults to com.local.ipad-sidecar)
+LAUNCHD_LABEL="com.local.ipad-sidecar"

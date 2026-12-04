@@ -1,0 +1,512 @@
+#!/bin/bash
+# ipad — macOS wireless Sidecar CLI & home auto-connect helper
+set -uo pipefail
+
+export PATH="/usr/sbin:/sbin:/usr/bin:/bin"
+
+CTL="$HOME/.local/libexec/sidecar-ctl"
+CONF_DIR="$HOME/.config/ipad-sidecar"
+CONF_FILE="$CONF_DIR/config"
+STATE_DIR="$HOME/.local/var/state"
+STATE_FILE="$STATE_DIR/ipad-sidecar.state"
+LOCK_DIR="$STATE_DIR/ipad-sidecar.lock"
+LOG_FILE="$HOME/.local/var/log/ipad-sidecar.log"
+
+IPAD_UUID=""
+HOME_GATEWAY_MACS=""
+MANUAL_WAIT_SECONDS="25"
+AUTO_ENABLED="1"
+LAUNCHD_LABEL="com.local.ipad-sidecar"
+
+mkdir -p "$CONF_DIR" "$STATE_DIR" "$(dirname "$LOG_FILE")"
+
+load_config() {
+  if [ -f "$CONF_FILE" ]; then
+    # shellcheck disable=SC1090
+    source "$CONF_FILE"
+  fi
+  LABEL="${LAUNCHD_LABEL:-com.local.ipad-sidecar}"
+  PLIST="$HOME/Library/LaunchAgents/${LABEL}.plist"
+}
+
+require_ctl() {
+  if [ ! -x "$CTL" ]; then
+    echo "未找到 $CTL，请先在仓库目录运行 ./install.sh 编译安装。" >&2
+    exit 1
+  fi
+}
+
+log_msg() {
+  if [ -f "$LOG_FILE" ] && [ "$(wc -l <"$LOG_FILE" 2>/dev/null || echo 0)" -gt 500 ]; then
+    tail -200 "$LOG_FILE" >"$LOG_FILE.tmp" 2>/dev/null && mv "$LOG_FILE.tmp" "$LOG_FILE"
+  fi
+  printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG_FILE"
+}
+
+normalize_mac_posix() {
+  local raw="$1"
+  local IFS=:
+  local parts
+  read -r -a parts <<<"$raw"
+  if [ "${#parts[@]}" -ne 6 ]; then
+    return 1
+  fi
+  local out="" p
+  for p in "${parts[@]}"; do
+    p=$(printf '%s' "$p" | tr '[:upper:]' '[:lower:]')
+    if [ "${#p}" -eq 1 ]; then
+      p="0$p"
+    fi
+    if [ -z "$out" ]; then
+      out="$p"
+    else
+      out="$out:$p"
+    fi
+  done
+  printf '%s\n' "$out"
+}
+
+lookup_gw_mac() {
+  local gw="$1"
+  local raw=""
+  raw=$(arp -n "$gw" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="at") {print $(i+1); exit}}')
+  if [ -z "$raw" ] || [ "$raw" = "(incomplete)" ]; then
+    ping -c 1 -W 300 "$gw" >/dev/null 2>&1 || true
+    raw=$(arp -n "$gw" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="at") {print $(i+1); exit}}')
+  fi
+  if [ -n "$raw" ] && [ "$raw" != "(incomplete)" ]; then
+    normalize_mac_posix "$raw"
+    return 0
+  fi
+  return 1
+}
+
+get_current_gateway_mac() {
+  local gws=()
+  local gw_route gw_en0
+  gw_route=$(route -n get default 2>/dev/null | awk '/gateway:/{print $2; exit}')
+  gw_en0=$(ipconfig getoption en0 router 2>/dev/null || true)
+
+  if [ -n "$gw_route" ] && [[ "$gw_route" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    gws+=("$gw_route")
+  fi
+  if [ -n "$gw_en0" ] && [ "$gw_en0" != "$gw_route" ]; then
+    gws+=("$gw_en0")
+  fi
+
+  local gw mac
+  for gw in "${gws[@]}"; do
+    if mac=$(lookup_gw_mac "$gw"); then
+      printf '%s %s\n' "$gw" "$mac"
+      return 0
+    fi
+  done
+  return 1
+}
+
+is_at_home() {
+  [ -n "$HOME_GATEWAY_MACS" ] || return 1
+  local cur_info cur_mac m
+  if ! cur_info=$(get_current_gateway_mac); then
+    return 1
+  fi
+  cur_mac="${cur_info#* }"
+  for m in $HOME_GATEWAY_MACS; do
+    if [ "$cur_mac" = "$m" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+PREV_HOME=0
+PREV_AWAKE=1
+PREV_CONNECTED=0
+SUPPRESSED=0
+LAST_FAIL_TS=0
+
+load_state() {
+  if [ -f "$STATE_FILE" ]; then
+    # shellcheck disable=SC1090
+    source "$STATE_FILE"
+  fi
+}
+
+save_state() {
+  cat >"$STATE_FILE.tmp" <<EOF
+PREV_HOME=${PREV_HOME}
+PREV_AWAKE=${PREV_AWAKE}
+PREV_CONNECTED=${PREV_CONNECTED}
+SUPPRESSED=${SUPPRESSED}
+LAST_FAIL_TS=${LAST_FAIL_TS}
+EOF
+  mv "$STATE_FILE.tmp" "$STATE_FILE"
+}
+
+query_sidecar_status() {
+  require_ctl
+  local args=(status)
+  if [ -n "$IPAD_UUID" ]; then
+    args+=(--uuid "$IPAD_UUID")
+  fi
+  local key val
+  LOCKED=0
+  DISPLAY_ASLEEP=0
+  CONNECTED=0
+  DEVICE_FOUND=0
+  DEVICE_ID=""
+  DEVICE_NAME=""
+  DEVICE_MODEL=""
+  STATUS_HEX="0x0"
+  WIFI_P2P=0
+
+  while IFS='=' read -r key val; do
+    case "$key" in
+      LOCKED) LOCKED="$val" ;;
+      DISPLAY_ASLEEP) DISPLAY_ASLEEP="$val" ;;
+      CONNECTED) CONNECTED="$val" ;;
+      DEVICE_FOUND) DEVICE_FOUND="$val" ;;
+      DEVICE_ID) DEVICE_ID="$val" ;;
+      DEVICE_NAME) DEVICE_NAME="$val" ;;
+      DEVICE_MODEL) DEVICE_MODEL="$val" ;;
+      STATUS_HEX) STATUS_HEX="$val" ;;
+      WIFI_P2P) WIFI_P2P="$val" ;;
+    esac
+  done < <("$CTL" "${args[@]}" 2>/dev/null)
+}
+
+acquire_lock() {
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    echo "$$" >"$LOCK_DIR/pid"
+    trap 'rm -rf "$LOCK_DIR"' EXIT
+    return 0
+  fi
+  local lock_mtime now
+  lock_mtime=$(stat -f %m "$LOCK_DIR" 2>/dev/null || echo 0)
+  now=$(date +%s)
+  if [ $((now - lock_mtime)) -gt 60 ]; then
+    rm -rf "$LOCK_DIR"
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+      echo "$$" >"$LOCK_DIR/pid"
+      trap 'rm -rf "$LOCK_DIR"' EXIT
+      return 0
+    fi
+  fi
+  return 1
+}
+
+cmd_connect() {
+  require_ctl
+  local wait_sec="$MANUAL_WAIT_SECONDS"
+  local force_flag=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --wait)
+        wait_sec="${2:-$MANUAL_WAIT_SECONDS}"
+        shift 2
+        ;;
+      --force|-f)
+        force_flag="--force"
+        shift
+        ;;
+      *)
+        shift
+        ;;
+    esac
+  done
+
+  load_state
+  SUPPRESSED=0
+  LAST_FAIL_TS=0
+  save_state
+
+  local args=(connect --wait "$wait_sec")
+  [ -n "$IPAD_UUID" ] && args+=(--uuid "$IPAD_UUID")
+  [ -n "$force_flag" ] && args+=("$force_flag")
+
+  local out rc err_file err
+  err_file=$(mktemp "${TMPDIR:-/tmp}/ipad-connect.XXXXXX")
+
+  query_sidecar_status
+  if [ "$CONNECTED" = "1" ]; then
+    rm -f "$err_file"
+    echo "iPad（${DEVICE_NAME:-iPad}）已经连着啦。"
+    return 0
+  fi
+  if [ -z "$force_flag" ] && [ "$WIFI_P2P" != "1" ] && [ "$wait_sec" -gt 0 ]; then
+    if [ "$DEVICE_FOUND" = "1" ]; then
+      echo "检测到 iPad 还没广播 WiFiP2P（可能锁屏或刚亮屏），请点亮解锁 iPad，正在等待就绪（最多 ${wait_sec}s）..."
+    else
+      echo "暂未发现 iPad，正在等待上线（最多 ${wait_sec}s）..."
+    fi
+  fi
+
+  out=$("$CTL" "${args[@]}" 2>"$err_file")
+  rc=$?
+  err=$(cat "$err_file" 2>/dev/null || true)
+  rm -f "$err_file"
+
+  if [ "$rc" -eq 0 ]; then
+    PREV_CONNECTED=1
+    SUPPRESSED=0
+    save_state
+    log_msg "MANUAL connected: $out"
+    if [ "$out" = "ALREADY_CONNECTED" ]; then
+      echo "iPad 已经连着啦。"
+    else
+      echo "已连上 iPad（随航无线投屏）。"
+    fi
+    return 0
+  elif [ "$rc" -eq 3 ]; then
+    log_msg "MANUAL failed (no WiFiP2P): $err"
+    echo "连接失败：iPad 仍未广播 WiFiP2P（请确认 iPad 已解锁且开启 Wi-Fi，再试一次，或用 ipad --force 强制尝试）。" >&2
+    return 3
+  elif [ "$rc" -eq 2 ]; then
+    log_msg "MANUAL failed (no device): $err"
+    echo "连接失败：未发现可用 iPad（请确认蓝牙/Wi-Fi 开启且登录同一 Apple ID）。" >&2
+    return 2
+  else
+    log_msg "MANUAL failed (rc=$rc): $err"
+    echo "连接失败（rc=$rc）：$err" >&2
+    return "$rc"
+  fi
+}
+
+cmd_disconnect() {
+  require_ctl
+  load_state
+  SUPPRESSED=1
+  PREV_CONNECTED=0
+  save_state
+
+  local args=(disconnect)
+  [ -n "$IPAD_UUID" ] && args+=(--uuid "$IPAD_UUID")
+
+  local out rc
+  out=$("$CTL" "${args[@]}" 2>&1)
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    log_msg "MANUAL disconnected (auto suppressed until next unlock/home/manual): $out"
+    if [ "$out" = "NOT_CONNECTED" ]; then
+      echo "当前本来就没连着 iPad（已暂挂自动连入，直到下次锁屏解锁/回家或运行 ipad）。"
+    else
+      echo "已断开 iPad，并暂挂自动连入（下次锁屏解锁/回家或手动执行 ipad 会恢复自动连）。"
+    fi
+    return 0
+  else
+    echo "断开失败：$out" >&2
+    return "$rc"
+  fi
+}
+
+cmd_status() {
+  query_sidecar_status
+  load_state
+
+  local gw_info="未获取到" at_home_txt="否"
+  if gw_info=$(get_current_gateway_mac); then
+    if is_at_home; then
+      at_home_txt="是（网关 ${gw_info}）"
+    else
+      at_home_txt="否（当前网关 ${gw_info}）"
+    fi
+  fi
+
+  local daemon_txt="未加载"
+  if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+    daemon_txt="运行中"
+  fi
+
+  local auto_txt="开启"
+  [ "$AUTO_ENABLED" != "1" ] && auto_txt="已关闭"
+  [ "$SUPPRESSED" = "1" ] && auto_txt="${auto_txt}（本次手动断开暂挂中）"
+
+  echo "在家判断: ${at_home_txt}"
+  echo "自动连入: ${auto_txt} | 后台任务: ${daemon_txt}"
+  if [ "$DEVICE_FOUND" = "1" ]; then
+    echo "目标设备: ${DEVICE_NAME} (${DEVICE_MODEL}, ${DEVICE_ID})"
+    echo "随航状态: $([ "$CONNECTED" = "1" ] && echo "已连接" || echo "未连接") | WiFiP2P: $([ "$WIFI_P2P" = "1" ] && echo "就绪" || echo "未就绪") (${STATUS_HEX})"
+  else
+    echo "目标设备: 暂未发现"
+  fi
+}
+
+cmd_auto() {
+  local sub="${1:-status}"
+  case "$sub" in
+    on|enable)
+      if grep -q '^AUTO_ENABLED=' "$CONF_FILE" 2>/dev/null; then
+        sed -i '' 's/^AUTO_ENABLED=.*/AUTO_ENABLED="1"/' "$CONF_FILE"
+      else
+        echo 'AUTO_ENABLED="1"' >>"$CONF_FILE"
+      fi
+      load_state
+      SUPPRESSED=0
+      save_state
+      if [ -f "$PLIST" ]; then
+        launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null || true
+      fi
+      log_msg "AUTO enabled"
+      echo "已开启在家自动连入 iPad。"
+      ;;
+    off|disable)
+      if grep -q '^AUTO_ENABLED=' "$CONF_FILE" 2>/dev/null; then
+        sed -i '' 's/^AUTO_ENABLED=.*/AUTO_ENABLED="0"/' "$CONF_FILE"
+      else
+        echo 'AUTO_ENABLED="0"' >>"$CONF_FILE"
+      fi
+      launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+      log_msg "AUTO disabled"
+      echo "已关闭在家自动连入（仍可随时手动运行 ipad 连接）。"
+      ;;
+    *)
+      cmd_status
+      ;;
+  esac
+}
+
+cmd_home() {
+  local sub="${1:-show}"
+  local cur_info cur_mac m
+  if [ "$sub" = "add" ]; then
+    if ! cur_info=$(get_current_gateway_mac); then
+      echo "获取当前路由器 MAC 失败，请确认已连上网络。" >&2
+      return 1
+    fi
+    cur_mac="${cur_info#* }"
+    for m in $HOME_GATEWAY_MACS; do
+      if [ "$m" = "$cur_mac" ]; then
+        echo "当前路由器 ${cur_mac} 已经在家里列表里啦。"
+        return 0
+      fi
+    done
+    local new_list
+    new_list=$(echo "$HOME_GATEWAY_MACS $cur_mac" | xargs)
+    if grep -q '^HOME_GATEWAY_MACS=' "$CONF_FILE" 2>/dev/null; then
+      sed -i '' "s|^HOME_GATEWAY_MACS=.*|HOME_GATEWAY_MACS=\"${new_list}\"|" "$CONF_FILE"
+    else
+      echo "HOME_GATEWAY_MACS=\"${new_list}\"" >>"$CONF_FILE"
+    fi
+    log_msg "HOME added gateway MAC $cur_mac"
+    echo "已将当前路由器（${cur_info}）加入家里网络列表。"
+  else
+    echo "已登记的家里路由器 MAC: ${HOME_GATEWAY_MACS:-无}"
+    if cur_info=$(get_current_gateway_mac); then
+      echo "当前网络网关: ${cur_info} ($(is_at_home && echo "匹配：在家" || echo "不匹配：不在家"))"
+    else
+      echo "当前网络网关: 未检测到"
+    fi
+  fi
+}
+
+cmd_tick() {
+  [ "$AUTO_ENABLED" = "1" ] || return 0
+  acquire_lock || return 0
+
+  load_state
+  query_sidecar_status
+
+  local awake=1
+  if [ "$LOCKED" = "1" ] || [ "$DISPLAY_ASLEEP" = "1" ]; then
+    awake=0
+  fi
+
+  local at_home=0
+  if is_at_home; then
+    at_home=1
+  fi
+
+  if [ "$PREV_HOME" = "0" ] && [ "$at_home" = "1" ]; then
+    if [ "$SUPPRESSED" = "1" ]; then
+      log_msg "TICK returned home -> clearing suppression"
+    fi
+    SUPPRESSED=0
+  fi
+  if [ "$PREV_AWAKE" = "0" ] && [ "$awake" = "1" ]; then
+    if [ "$SUPPRESSED" = "1" ]; then
+      log_msg "TICK Mac woke/unlocked -> clearing suppression"
+    fi
+    SUPPRESSED=0
+  fi
+
+  if [ "$PREV_CONNECTED" = "1" ] && [ "$CONNECTED" = "0" ] && [ "$awake" = "1" ] && [ "$at_home" = "1" ] && [ "$WIFI_P2P" = "1" ]; then
+    SUPPRESSED=1
+    log_msg "TICK disconnect while both awake -> suppressing auto-reconnect until next unlock/home/manual"
+  fi
+
+  local now
+  now=$(date +%s)
+
+  if [ "$at_home" = "1" ] && [ "$awake" = "1" ] && [ "$CONNECTED" = "0" ] && [ "$DEVICE_FOUND" = "1" ] && [ "$WIFI_P2P" = "1" ] && [ "$SUPPRESSED" = "0" ]; then
+    if [ $((now - LAST_FAIL_TS)) -ge 60 ]; then
+      local args=(connect --wait 0)
+      [ -n "$IPAD_UUID" ] && args+=(--uuid "$IPAD_UUID")
+      local out rc
+      if out=$("$CTL" "${args[@]}" 2>&1); then
+        CONNECTED=1
+        log_msg "TICK auto-connected: $out"
+      else
+        rc=$?
+        LAST_FAIL_TS="$now"
+        log_msg "TICK auto-connect failed (rc=$rc): $out"
+      fi
+    fi
+  fi
+
+  PREV_HOME="$at_home"
+  PREV_AWAKE="$awake"
+  PREV_CONNECTED="$CONNECTED"
+  save_state
+}
+
+cmd_help() {
+  cat <<'EOF'
+用法: ipad [子命令]
+  ipad / ipad on [--wait 秒] [--force]  连上 iPad（未就绪时自动等 WiFiP2P 后连）
+  ipad off                              断开 iPad（并暂挂自动重连，不跟你抢屏）
+  ipad status                           查看在家状态、iPad 就绪态与自动连入状态
+  ipad auto on | off                    开关在家自动连入后台服务
+  ipad home [add]                       查看家里路由器指纹 / 把当前路由器加入家里列表
+  ipad log                              查看最近后台日志
+EOF
+}
+
+load_config
+
+case "${1:-on}" in
+  on|connect)
+    shift || true
+    cmd_connect "$@"
+    ;;
+  --wait|--force|-f)
+    cmd_connect "$@"
+    ;;
+  off|disconnect)
+    cmd_disconnect
+    ;;
+  status|st)
+    cmd_status
+    ;;
+  auto)
+    shift || true
+    cmd_auto "$@"
+    ;;
+  home)
+    shift || true
+    cmd_home "$@"
+    ;;
+  log|logs)
+    tail -n 30 "$LOG_FILE" 2>/dev/null || echo "暂无日志。"
+    ;;
+  _tick)
+    cmd_tick
+    ;;
+  help|-h|--help)
+    cmd_help
+    ;;
+  *)
+    echo "未知参数: $1" >&2
+    cmd_help >&2
+    exit 1
+    ;;
+esac
